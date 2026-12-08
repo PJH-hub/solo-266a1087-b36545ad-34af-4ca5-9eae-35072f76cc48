@@ -1,0 +1,37 @@
+{
+  "_comment": "价格单位：分。queue 按 seq（提交顺序）排列，seq 最小者为队首。",
+  "products": [
+    {"sku": "A-1001", "name": "鲜榨苹果汁 1L", "price_cents": 1299, "version": 4},
+    {"sku": "A-1002", "name": "原味酸奶 200g",  "price_cents": 899,  "version": 2},
+    {"sku": "A-1003", "name": "烘焙挂耳咖啡 10袋", "price_cents": 1990, "version": 1},
+    {"sku": "A-1004", "name": "手工芝麻麻花 250g", "price_cents": 590, "version": 5},
+    {"sku": "A-1005", "name": "柠檬气泡水 330ml", "price_cents": 450, "version": 2}
+  ],
+  "queue": [
+    {
+      "seq": 1, "txn_id": "T-20251118-001", "txn_label": "11/18 门店批量调价（整单）",
+      "sku": "A-1001", "old_price": 1199, "new_price": 1099,
+      "expected_ver": 3, "new_ver": 3, "submitted_at": "2025-11-18T09:20:00+08:00"
+    },
+    {
+      "seq": 2, "txn_id": "T-20251119-001", "txn_label": "11/19 门店调价 A 批",
+      "sku": "A-1002", "old_price": 899, "new_price": 849,
+      "expected_ver": 2, "new_ver": 3, "submitted_at": "2025-11-19T10:05:00+08:00"
+    },
+    {
+      "seq": 3, "txn_id": "T-20251119-002", "txn_label": "11/19 门店调价 B 批",
+      "sku": "A-1003", "old_price": 1990, "new_price": 1890,
+      "expected_ver": 1, "new_ver": 2, "submitted_at": "2025-11-19T11:40:00+08:00"
+    },
+    {
+      "seq": 4, "txn_id": "T-20251119-003", "txn_label": "11/19 门店调价 C 批",
+      "sku": "A-1002", "old_price": 849, "new_price": 799,
+      "expected_ver": 3, "new_ver": 4, "submitted_at": "2025-11-19T15:10:00+08:00"
+    },
+    {
+      "seq": 5, "txn_id": "T-20251120-001", "txn_label": "11/20 门店调价",
+      "sku": "A-1004", "old_price": 590, "new_price": 550,
+      "expected_ver": 5, "new_ver": 6, "submitted_at": "2025-11-20T08:55:00+08:00"
+    }
+  ]
+}

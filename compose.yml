@@ -1,0 +1,31 @@
+services:
+  pricecopy-demo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pricecopy-demo:local
+    container_name: pricecopy-demo
+    ports:
+      - "5000:5000"
+    environment:
+      # 演示用密钥；生产环境请改为随机值并放在 secrets 中
+      FLASK_SECRET: "pricecopy-demo-secret"
+      PRICE_DEMO_DB: "/app/data/pricecopy.db"
+      PORT: "5000"
+    volumes:
+      # 持久化 SQLite；删除卷即回到全新种子数据
+      - pricecopy-data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5000/healthz').status==200 else 1)"
+      interval: 20s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  pricecopy-data: {}

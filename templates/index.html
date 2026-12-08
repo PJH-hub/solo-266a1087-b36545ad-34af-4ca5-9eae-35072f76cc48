@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>门店价目副本 · 跳过与追赶演练</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div>
+    <h1>门店价目副本 · 跳过与追赶演练</h1>
+    <p class="sub">示例数据：本店副本与主库调价队列（按提交顺序）。试跑只做推演，不写价目。</p>
+  </div>
+  <div class="progress">
+    <div class="progress-label">
+      同步进度：已处理到第 <b>{{ snap.state.cursor_seq }}</b> / {{ last_seq }} 笔
+    </div>
+    {% set pct = (100 * snap.state.cursor_seq / last_seq) if last_seq else 0 %}
+    <div class="bar"><div class="bar-fill" style="width: {{ '%.1f'|format(pct) }}%"></div></div>
+    <div class="progress-sub">副本修订号 {{ snap.state.revision }}（每次副本或队列变动递增）</div>
+  </div>
+</header>
+
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% if messages %}
+    <div class="flashes">
+      {% for cat, msg in messages %}<div class="flash {{ cat }}">{{ msg }}</div>{% endfor %}
+    </div>
+  {% endif %}
+{% endwith %}
+
+{% if trial %}
+  {% if trial.stale or trial.expired %}
+    <div class="flash error sticky">
+      试跑已失效（{{ '超过 15 分钟，已过期' if trial.expired else '副本或队列在试跑后发生变动' }}）。
+      请重新试跑后再确认；当前页面不允许确认。
+    </div>
+  {% endif %}
+{% endif %}
+
+<main class="grid">
+  <section class="card queue">
+    <h2>主库调价队列 <span class="tag">按提交顺序</span></h2>
+    <p class="hint">队首（第 {{ head.seq if head else '—' }} 笔）可整笔跳过；后续改价按顺序校验“原价 + 版本”。</p>
+    <table>
+      <thead>
+        <tr><th>序号</th><th>事务</th><th>商品</th><th>原价 → 新价</th><th>版本</th><th>状态</th></tr>
+      </thead>
+      <tbody>
+      {% for q in snap.queue %}
+        {% set is_head = head and q.seq == head.seq %}
+        {% set is_applied = trial and q.seq in trial_applied %}
+        {% set is_conflict = trial and conflict_seq == q.seq %}
+        {% set is_processed = q.seq <= snap.state.cursor_seq %}
+        <tr class="{{ 'head' if is_head else '' }}{{ ' conflict-row' if is_conflict else '' }}">
+          <td>{{ q.seq }}</td>
+          <td>
+            <div class="txn">{{ q.txn_label }}</div>
+            <div class="mono small">{{ q.txn_id }}</div>
+          </td>
+          <td><span class="mono">{{ q.sku }}</span></td>
+          <td class="mono">{{ money(q.old_price) }} → {{ money(q.new_price) }}</td>
+          <td class="mono">v{{ q.expected_ver }} → v{{ q.new_ver }}</td>
+          <td>
+            {% if is_processed %}<span class="pill done">已处理</span>
+            {% elif is_head %}<span class="pill headpill">队首 · 可跳过</span>
+            {% elif is_conflict %}<span class="pill bad">冲突 · 停在此笔之前</span>
+            {% elif is_applied %}<span class="pill good">试跑通过</span>
+            {% else %}<span class="pill">待试跑</span>{% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% if not snap.queue %}<p class="empty">队列为空。</p>{% endif %}
+  </section>
+
+  <section class="card copy">
+    <h2>门店副本 <span class="tag">可更正</span></h2>
+    <p class="hint">更正价格或版本会让已有试跑失效。主库目标值取队列中该商品最后一条改价。</p>
+    <table>
+      <thead>
+        <tr><th>商品</th><th>价格</th><th>版本</th><th>与主库</th><th>更正副本</th></tr>
+      </thead>
+      <tbody>
+      {% for p in snap.products %}
+        {% set t = targets.get(p.sku) %}
+        <tr>
+          <td><span class="mono">{{ p.sku }}</span><div class="small">{{ p.name }}</div></td>
+          <td class="mono">{{ money(p.price_cents) }}</td>
+          <td class="mono">v{{ p.version }}</td>
+          <td>
+            {% if not t %}<span class="pill">无主库改价</span>
+            {% elif p.price_cents == t.price_cents and p.version == t.version %}<span class="pill good">一致</span>
+            {% else %}
+              <span class="pill bad">不符</span>
+              <div class="small">
+                {% if p.price_cents != t.price_cents %}主库 {{ money(t.price_cents) }}{% endif %}
+                {% if p.price_cents != t.price_cents and p.version != t.version %} · {% endif %}
+                {% if p.version != t.version %}主库 v{{ t.version }}{% endif %}
+              </div>
+            {% endif %}
+          </td>
+          <td>
+            <form class="inline" method="post" action="{{ url_for('branch_edit') }}">
+              <input type="hidden" name="sku" value="{{ p.sku }}">
+              <input class="num" name="price" placeholder="价格如 10.50" inputmode="decimal">
+              <input class="num" name="version" placeholder="版本如 3" inputmode="numeric">
+              <button type="submit" class="small-btn">更正</button>
+            </form>
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <div class="toolbar">
+      <form method="post" action="{{ url_for('queue_append') }}" class="inline">
+        <select name="sku">
+          {% for p in snap.products %}<option value="{{ p.sku }}">{{ p.sku }} · {{ p.name }}</option>{% endfor %}
+        </select>
+        <button type="submit" class="secondary">模拟主库再提交一笔改价</button>
+      </form>
+      <form method="post" action="{{ url_for('reset') }}" class="inline"
+            onsubmit="return confirm('恢复演示初始数据？当前进度会被清空。')">
+        <button type="submit" class="ghost">恢复初始数据</button>
+      </form>
+    </div>
+  </section>
+</main>
+
+<section class="card trial">
+  <h2>试跑与提交</h2>
+  <form method="post" action="{{ url_for('start_trial') }}" class="inline">
+    <button type="submit" class="primary" {% if not head %}disabled{% endif %}>试跑：跳过队首，推演后续事务</button>
+    {% if not head %}<span class="small">队列为空，无可试跑。</span>{% endif %}
+  </form>
+
+  {% if trial %}
+    {% set pl = trial.payload %}
+    <div class="snapshot-line">
+      <span class="tag">试跑快照</span>
+      <span class="mono small">游标 {{ pl.snapshot.cursor_seq }} · 修订 {{ pl.snapshot.revision }} · 指纹 {{ trial.fingerprint[:12] }}</span>
+      {% if trial.stale %}<span class="pill bad">已失效</span>{% elif trial.expired %}<span class="pill bad">已过期</span>{% else %}<span class="pill good">有效</span>{% endif %}
+    </div>
+    <p class="summary">{{ pl.summary }}</p>
+
+    <div class="trial-block">
+      <h3>① 跳过队首</h3>
+      {% set s = pl.skipped %}
+      <p>
+        第 {{ s.seq }} 笔 · {{ s.txn_label }}（<span class="mono">{{ s.txn_id }}</span>）·
+        <span class="mono">{{ s.sku }}</span> {{ s.name or '' }} ·
+        {{ money(s.old_price) }} → {{ money(s.new_price) }} · v{{ s.expected_ver }} → v{{ s.new_ver }}
+        <span class="small muted">（跳过：副本不改）</span>
+      </p>
+      {% if not s.product_found %}<p class="small">注意：该商品在副本中不存在。</p>{% endif %}
+    </div>
+
+    <div class="trial-block">
+      <h3>② 后续改价推演</h3>
+      {% if pl.applied %}
+        <ol class="applied">
+          {% for a in pl.applied %}
+          <li>
+            第 {{ a.seq }} 笔 · {{ a.txn_label }} ·
+            <span class="mono">{{ a.sku }}</span> {{ money(a.old_price) }} → {{ money(a.new_price) }} ·
+            v{{ a.old_version }} → v{{ a.new_version }}
+          </li>
+          {% endfor %}
+        </ol>
+      {% else %}
+        <p class="small muted">队首之后没有可应用的改价。</p>
+      {% endif %}
+
+      {% if pl.conflict %}
+        {% set c = pl.conflict %}
+        <div class="conflict">
+          <h4>停在整笔事务之前</h4>
+          <p>事务 <span class="mono">{{ c.txn_id }}</span>（{{ c.txn_label }}，第 {{ c.seq }} 笔）·
+            商品 <span class="mono">{{ c.sku }}</span> {{ c.name or '' }}</p>
+          <ul>
+            {% for m in c.mismatches %}
+            <li>{{ {'price':'原价','version':'版本','sku':'商品'}.get(m.field, m.field) }}：
+              预期 <b>{{ m.expected_text }}</b>，实有 <b>{{ m.actual_text }}</b>
+            </li>
+            {% endfor %}
+          </ul>
+          <p class="small">该笔事务整笔未执行；此前的推演结果仅用于展示，不会写库。</p>
+        </div>
+      {% endif %}
+    </div>
+
+    {% if pl.queue_tail_reached %}
+    <div class="trial-block">
+      <h3>③ 走到队尾 · 队首商品与主库的剩余差异</h3>
+      {% if pl.trailing_mismatches %}
+        <table class="mini">
+          <thead><tr><th>商品</th><th>副本价格</th><th>副本版本</th><th>与主库不符项</th></tr></thead>
+          <tbody>
+          {% for m in pl.trailing_mismatches %}
+            <tr>
+              <td><span class="mono">{{ m.sku }}</span> {{ m.name or '' }}</td>
+              <td class="mono">{{ m.price_text }}</td>
+              <td class="mono">{{ m.version_text }}</td>
+              <td>
+                {% for i in m.issues %}
+                  <span class="small">{{ {'price':'价格','version':'版本','sku':'商品'}.get(i.field, i.field) }} 预期 {{ i.expected_text }} / 实有 {{ i.actual_text }}</span>{% if not loop.last %}<br>{% endif %}
+                {% endfor %}
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+        <p class="small muted">这些差异来自被跳过的队首这笔改价，确认提交后仍会保留（跳过的意思是副本不改）。</p>
+      {% else %}
+        <p class="small muted">队首涉及的商品在推演结果中与主库一致。</p>
+      {% endif %}
+    </div>
+    {% endif %}
+
+    <div class="confirm-row">
+      <form method="post" action="{{ url_for('confirm') }}" class="inline"
+            onsubmit="return confirm('确认提交“跳过队首 + 后续改价”？')">
+        <input type="hidden" name="trial_id" value="{{ trial.id }}">
+        <button type="submit" class="primary"
+          {% if trial.stale or trial.expired or not pl.queue_tail_reached %}disabled{% endif %}>
+          确认并提交
+        </button>
+      </form>
+      <span class="small muted">
+        {% if trial.stale or trial.expired %}当前试跑已失效，请重新试跑。更正确认。
+        {% elif not pl.queue_tail_reached %}试跑未走到队尾（存在冲突），不能提交。
+        {% else %}确认时会在事务内再次校验；数据有变化则整笔拒绝并回滚。{% endif %}
+      </span>
+    </div>
+  {% else %}
+    <p class="small muted">尚无试跑结果。点击上方按钮开始推演。</p>
+  {% endif %}
+</section>
+
+<section class="card history">
+  <h2>操作记录</h2>
+  <table class="mini">
+    <thead><tr><th>时间</th><th>动作</th><th>详情</th></tr></thead>
+    <tbody>
+    {% for h in history %}
+      <tr>
+        <td class="mono small">{{ h.at }}</td>
+        <td>{{ {'trial':'试跑','commit':'确认提交','stale_reject':'拒绝确认','branch_edit':'更正副本','queue_append':'主库追加','reset':'恢复初始'}.get(h.action, h.action) }}</td>
+        <td class="mono small">{{ h.detail }}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="3" class="small muted">暂无记录。</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<footer class="foot">
+  演示环境 · 数据为样例 · 价格单位元（库内为分）· <span class="mono">/api/state</span> 可查看当前状态
+</footer>
+</body>
+</html>

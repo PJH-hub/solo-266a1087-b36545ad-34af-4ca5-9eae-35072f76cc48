@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Runtime data (SQLite)
+data/*.db
+data/*.db-wal
+data/*.db-shm
+
+# Local artifacts
+.screenshots/
