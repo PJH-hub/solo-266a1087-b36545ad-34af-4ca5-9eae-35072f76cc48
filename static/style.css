@@ -88,6 +88,13 @@ tr.conflict-row td { background: var(--bad-soft); }
 .inline select { width: auto; max-width: 220px; }
 .toolbar { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line); }
 
+.cleanup { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line); }
+.cleanup-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+.cleanup-head h3 { margin: 0 0 8px; }
+.cleanup .inline { margin-top: 4px; }
+.cleanup-last { margin: 8px 0 0; color: var(--muted); }
+.cleanup-last b { color: var(--accent); }
+
 button {
   font: inherit; font-size: 13px; border-radius: 7px; padding: 7px 14px; cursor: pointer;
   border: 1px solid var(--accent); background: var(--accent); color: #fff;

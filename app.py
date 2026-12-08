@@ -65,7 +65,29 @@ CREATE TABLE IF NOT EXISTS sync_state (
     id            INTEGER PRIMARY KEY CHECK (id = 1),
     cursor_seq    INTEGER NOT NULL DEFAULT 0,
     revision      INTEGER NOT NULL DEFAULT 0,
+    tail_seq      INTEGER NOT NULL DEFAULT 0,
     updated_at    TEXT NOT NULL
+);
+
+-- 主库每个商品“最新一笔调价”的目标值。清理历史明细时不能丢：
+-- 目标值用于页面展示，也用于追加调价时取原价/原版本（即使该笔被跳过也照样计入）。
+CREATE TABLE IF NOT EXISTS main_latest (
+    sku           TEXT PRIMARY KEY,
+    price_cents   INTEGER NOT NULL,
+    version       INTEGER NOT NULL,
+    seq           INTEGER NOT NULL,
+    txn_label     TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+
+-- 每次成功清理留一条记录，页面可显示“实际删除条数”。
+CREATE TABLE IF NOT EXISTS cleanup_log (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    at            TEXT NOT NULL,
+    cutoff_seq    INTEGER NOT NULL,
+    deleted_count INTEGER NOT NULL,
+    cursor_seq    INTEGER NOT NULL,
+    tail_seq      INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS trials (
@@ -101,14 +123,79 @@ def init_db() -> None:
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     with closing(connect()) as conn:
         conn.executescript(SCHEMA)
+        # 兼容旧数据卷：先补列/补表，再插默认行（旧表没有 tail_seq，直接 INSERT 会报错）。
+        migrate_schema(conn)
         conn.execute(
-            "INSERT OR IGNORE INTO sync_state (id, cursor_seq, revision, updated_at) "
-            "VALUES (1, 0, 0, ?)",
+            "INSERT OR IGNORE INTO sync_state (id, cursor_seq, revision, tail_seq, updated_at) "
+            "VALUES (1, 0, 0, 0, ?)",
             (now_iso(),),
         )
+        migrate_schema(conn)
         count = conn.execute("SELECT COUNT(*) AS n FROM main_queue").fetchone()["n"]
-        if count == 0 and os.path.exists(SEED_PATH):
+        state = conn.execute("SELECT tail_seq FROM sync_state WHERE id = 1").fetchone()
+        products = conn.execute("SELECT COUNT(*) AS n FROM branch_products").fetchone()["n"]
+        # 只有真正的全新库才写种子；队列被清理干净后重启不得把演示数据灌回来。
+        if count == 0 and products == 0 and state["tail_seq"] == 0 and os.path.exists(SEED_PATH):
             load_seed(conn)
+
+
+def migrate_schema(conn: sqlite3.Connection) -> None:
+    """在已有数据卷上原地升级：不删数据，只补列/补表。"""
+    columns = {r["name"] for r in conn.execute("PRAGMA table_info(sync_state)")}
+    if "tail_seq" not in columns and columns:
+        # 旧表已存在但没有 tail_seq：补列，并用现有队列最大序号回填队尾。
+        conn.execute("ALTER TABLE sync_state ADD COLUMN tail_seq INTEGER NOT NULL DEFAULT 0")
+        conn.execute(
+            "UPDATE sync_state SET tail_seq = COALESCE("
+            "(SELECT MAX(seq) FROM main_queue), cursor_seq, 0) WHERE id = 1"
+        )
+        conn.execute(
+            "UPDATE sync_state SET revision = revision + 1, updated_at = ? WHERE id = 1",
+            (now_iso(),),
+        )
+    if conn.execute("SELECT COUNT(*) AS n FROM main_latest").fetchone()["n"] == 0:
+        rows = conn.execute(
+            "SELECT seq, sku, new_price, new_ver, txn_label FROM main_queue ORDER BY seq"
+        ).fetchall()
+        for row in rows:
+            upsert_main_latest(conn, row["sku"], row["new_price"], row["new_ver"],
+                               row["seq"], row["txn_label"])
+
+
+def migrate_schema(conn: sqlite3.Connection) -> None:
+    """在已有数据卷上原地升级：不删数据，只补列/补表。"""
+    columns = {r["name"] for r in conn.execute("PRAGMA table_info(sync_state)")}
+    if "tail_seq" not in columns and columns:
+        conn.execute("ALTER TABLE sync_state ADD COLUMN tail_seq INTEGER NOT NULL DEFAULT 0")
+        conn.execute(
+            "UPDATE sync_state SET tail_seq = COALESCE("
+            "(SELECT MAX(seq) FROM main_queue), cursor_seq, 0) WHERE id = 1"
+        )
+        conn.execute(
+            "UPDATE sync_state SET revision = revision + 1, updated_at = ? WHERE id = 1",
+            (now_iso(),),
+        )
+    if conn.execute("SELECT COUNT(*) AS n FROM main_latest").fetchone()["n"] == 0:
+        rows = conn.execute(
+            "SELECT seq, sku, new_price, new_ver, txn_label FROM main_queue ORDER BY seq"
+        ).fetchall()
+        for row in rows:
+            upsert_main_latest(conn, row["sku"], row["new_price"], row["new_ver"],
+                               row["seq"], row["txn_label"])
+
+
+def upsert_main_latest(conn: sqlite3.Connection, sku: str, price_cents: int,
+                       version: int, seq: int, txn_label: str) -> None:
+    """只在 seq 更大时更新；清理是删除更旧的明细，绝不会新过现有的目标。"""
+    conn.execute(
+        "INSERT INTO main_latest (sku, price_cents, version, seq, txn_label, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(sku) DO UPDATE SET "
+        "price_cents = excluded.price_cents, version = excluded.version, "
+        "seq = excluded.seq, txn_label = excluded.txn_label, updated_at = excluded.updated_at "
+        "WHERE excluded.seq > main_latest.seq",
+        (sku, price_cents, version, seq, txn_label, now_iso()),
+    )
 
 
 def load_seed(conn: sqlite3.Connection) -> None:
@@ -120,6 +207,7 @@ def load_seed(conn: sqlite3.Connection) -> None:
             "VALUES (?, ?, ?, ?, ?, ?)",
             (row["sku"], row["sku"], row["name"], row["price_cents"], row["version"], now_iso()),
         )
+    max_seq = 0
     for row in seed["queue"]:
         conn.execute(
             "INSERT INTO main_queue (seq, txn_id, txn_label, sku, old_price, new_price, "
@@ -130,9 +218,13 @@ def load_seed(conn: sqlite3.Connection) -> None:
                 row["submitted_at"],
             ),
         )
+        upsert_main_latest(conn, row["sku"], row["new_price"], row["new_ver"],
+                           row["seq"], row["txn_label"])
+        max_seq = max(max_seq, row["seq"])
     conn.execute(
-        "UPDATE sync_state SET revision = revision + 1, updated_at = ? WHERE id = 1",
-        (now_iso(),),
+        "UPDATE sync_state SET tail_seq = MAX(tail_seq, ?), revision = revision + 1, "
+        "updated_at = ? WHERE id = 1",
+        (max_seq, now_iso()),
     )
 
 
@@ -142,7 +234,6 @@ def bump_revision(conn: sqlite3.Connection) -> int:
         (now_iso(),),
     )
     return conn.execute("SELECT revision FROM sync_state WHERE id = 1").fetchone()["revision"]
-
 
 def audit(conn: sqlite3.Connection, action: str, detail: str) -> None:
     conn.execute(
@@ -174,9 +265,9 @@ def money(cents: int | None) -> str:
 
 
 def snapshot(conn: sqlite3.Connection) -> dict:
-    """同一时点的只读快照：副本全部行、队列全部行、同步游标和修订号。
+    """同一时点的只读快照：副本全部行、队列全部行、同步游标/队尾/修订号。
 
-    若当前连接不在事务中，则用一个 DEFERRED 读事务把三条 SELECT 包在一起，
+    若当前连接不在事务中，则用一个 DEFERRED 读事务把几条 SELECT 包在一起，
     保证读到的副本与队列来自同一时点（WAL 下读事务看到一致的快照）。
     """
     own_txn = not conn.in_transaction
@@ -191,21 +282,37 @@ def snapshot(conn: sqlite3.Connection) -> dict:
             "submitted_at FROM main_queue ORDER BY seq"
         )]
         state = dict(conn.execute(
-            "SELECT cursor_seq, revision FROM sync_state WHERE id = 1"
+            "SELECT cursor_seq, revision, tail_seq FROM sync_state WHERE id = 1"
         ).fetchone())
+        latest = {r["sku"]: dict(r) for r in conn.execute(
+            "SELECT sku, price_cents, version, seq, txn_label, updated_at FROM main_latest"
+        )}
+        cleanup = conn.execute(
+            "SELECT at, cutoff_seq, deleted_count, cursor_seq, tail_seq "
+            "FROM cleanup_log ORDER BY id DESC LIMIT 1"
+        ).fetchone()
     finally:
         if own_txn:
             conn.execute("COMMIT")
-    return {"products": products, "queue": queue, "state": state}
+    return {
+        "products": products, "queue": queue, "state": state,
+        "main_latest": latest,
+        "last_cleanup": dict(cleanup) if cleanup is not None else None,
+    }
 
 
 def fingerprint(snap: dict) -> str:
-    """内容指纹：副本/队列/游标任何变化都会改变它。"""
+    """内容指纹：只覆盖“尚未处理”的队列与副本/游标。
+
+    已经处理并被清理掉的历史明细不再参与指纹 —— 否则“只清历史”也会让
+    原本有效的试跑失效。待处理队列、副本、游标、队尾任何变化仍会改变指纹。
+    """
     canonical = json.dumps(
         {
             "products": snap["products"],
-            "queue": snap["queue"],
+            "pending": pending_queue(snap),
             "cursor": snap["state"]["cursor_seq"],
+            "tail": snap["state"]["tail_seq"],
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -219,16 +326,19 @@ def pending_queue(snap: dict) -> list[dict]:
 
 
 def main_targets(snap: dict) -> dict:
-    """主库视角的最新目标值：该商品在队列中最后一条改价的 new_price/new_ver。"""
-    targets: dict[str, dict] = {}
-    for q in snap["queue"]:
-        targets[q["sku"]] = {
-            "price_cents": q["new_price"],
-            "version": q["new_ver"],
-            "seq": q["seq"],
-            "txn_label": q["txn_label"],
+    """主库视角的最新目标值：来自 main_latest（清理历史后仍然保留）。
+
+    这样即使某商品的调价明细已被清理，页面仍显示该商品最新的目标价和版本。
+    """
+    return {
+        sku: {
+            "price_cents": row["price_cents"],
+            "version": row["version"],
+            "seq": row["seq"],
+            "txn_label": row["txn_label"],
         }
-    return targets
+        for sku, row in snap["main_latest"].items()
+    }
 
 
 def simulate(conn: sqlite3.Connection) -> dict:
@@ -507,7 +617,11 @@ def index():
     head = pending[0] if pending else None
     trial = find_current_trial(conn)
     targets = main_targets(snap)
-    last_seq = snap["queue"][-1]["seq"] if snap["queue"] else 0
+    # 队列被清空后仍以持久化的队尾序号展示进度（追加也从它之后继续）。
+    last_seq = max(
+        snap["state"]["tail_seq"],
+        snap["queue"][-1]["seq"] if snap["queue"] else 0,
+    )
     mismatched = [
         p for p in snap["products"]
         if p["sku"] in targets
@@ -638,29 +752,35 @@ def branch_edit():
 
 @app.post("/queue/append")
 def queue_append():
-    """模拟主库再提交一笔改价：新事务追加到队尾，并让旧试跑失效。"""
+    """模拟主库再提交一笔改价：新事务追加到队尾，并让旧试跑失效。
+
+    原价/原版本取该商品“主库最新目标值”（main_latest），它与队列明细分开保存，
+    所以调价明细被清理、队列清空后，追加仍从原队尾的下一个序号继续，
+    并且以最新目标值作为新调价的原值 —— 即使那条调价当时被跳过，也照样计入。
+    """
     sku = request.form.get("sku", "").strip()
-    conn = get_db()
-    with _db_lock:
+    with _db_lock, closing(connect()) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            base = conn.execute(
-                "SELECT new_price, new_ver FROM main_queue WHERE sku = ? ORDER BY seq DESC LIMIT 1",
-                (sku,),
+            latest = conn.execute(
+                "SELECT price_cents, version FROM main_latest WHERE sku = ?", (sku,)
             ).fetchone()
-            if base is None:
+            if latest is not None:
+                old_price, old_ver = latest["price_cents"], latest["version"]
+            else:
+                # 兼容尚无 main_latest 记录的商品：退回复本当前值。
                 copy = conn.execute(
                     "SELECT price_cents, version FROM branch_products WHERE sku = ?", (sku,)
                 ).fetchone()
                 if copy is None:
                     raise ValueError(f"主库与副本均无商品 {sku}")
                 old_price, old_ver = copy["price_cents"], copy["version"]
-            else:
-                old_price, old_ver = base["new_price"], base["new_ver"]
             new_price = max(100, old_price - 30)
             new_ver = old_ver + 1
+            # 队尾序号持久化在 sync_state，不依赖 main_queue 的 MAX(seq)：
+            # 明细清空后仍会从原队尾的下一个序号继续。
             next_seq = conn.execute(
-                "SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM main_queue"
+                "SELECT COALESCE(tail_seq, 0) + 1 AS n FROM sync_state WHERE id = 1"
             ).fetchone()["n"]
             txn_id = f"T-QUEUE-{next_seq:03d}"
             label = f"主库追加调价 #{next_seq}"
@@ -669,18 +789,96 @@ def queue_append():
                 "expected_ver, new_ver, submitted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (next_seq, txn_id, label, sku, old_price, new_price, old_ver, new_ver, now_iso()),
             )
+            upsert_main_latest(conn, sku, new_price, new_ver, next_seq, label)
+            conn.execute(
+                "UPDATE sync_state SET tail_seq = ?, revision = revision + 1, updated_at = ? "
+                "WHERE id = 1",
+                (next_seq, now_iso()),
+            )
             # 不在这里改 trials：试跑的指纹校验发现队列变化后会拒绝确认，
             # 页面也能据此显示“试跑已失效”，而不是“找不到试跑”。
-            bump_revision(conn)
             audit(conn, "queue_append",
-                   f"seq={next_seq} {sku} {money(old_price)} -> {money(new_price)}, "
-                   f"v{old_ver} -> v{new_ver}")
+                  f"seq={next_seq} {sku} {money(old_price)} -> {money(new_price)}, "
+                  f"v{old_ver} -> v{new_ver}")
             conn.execute("COMMIT")
         except Exception as exc:
             conn.execute("ROLLBACK")
             flash(str(exc), "error")
             return redirect(url_for("index"))
     flash(f"主库已追加第 {next_seq} 笔调价（{sku}）。之前的试跑已失效。", "ok")
+    return redirect(url_for("index"))
+
+
+@app.post("/queue/cleanup")
+def queue_cleanup():
+    """删除截至指定序号的“已处理”调价明细，返回实际删除条数。
+
+    规则：
+      * 截止序号不能超过同步游标 —— 未处理的改价不能被清理。
+      * 只删 seq <= 游标 且 seq <= 截止序号 的明细；游标、main_latest（目标值）
+        保持不变，因此历史被清掉后各商品仍显示主库最新目标价和版本。
+      * 整个删除 + 记录 + 修订号递增在同一事务内；任何失败整次回滚。
+      * 只清历史不改变“待处理队列”的内容，所以原本有效的试跑仍可确认。
+    """
+    raw_cutoff = request.form.get("cutoff_seq", "").strip()
+    try:
+        cutoff = int(raw_cutoff)
+    except (TypeError, ValueError):
+        flash("截止序号必须是整数。", "error")
+        return redirect(url_for("index"))
+    if cutoff < 0:
+        flash("截止序号不能为负。", "error")
+        return redirect(url_for("index"))
+
+    with _db_lock, closing(connect()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            state = conn.execute(
+                "SELECT cursor_seq, tail_seq FROM sync_state WHERE id = 1"
+            ).fetchone()
+            cursor = state["cursor_seq"]
+            if cutoff > cursor:
+                raise ValueError(
+                    f"截止序号 {cutoff} 超过同步游标 {cursor}：只能清理已处理的调价明细。"
+                )
+            rows = conn.execute(
+                "SELECT seq, txn_id, sku FROM main_queue WHERE seq <= ? ORDER BY seq",
+                (cutoff,),
+            ).fetchall()
+            deleted = len(rows)
+            if deleted:
+                conn.execute("DELETE FROM main_queue WHERE seq <= ?", (cutoff,))
+            conn.execute(
+                "INSERT INTO cleanup_log (at, cutoff_seq, deleted_count, cursor_seq, tail_seq) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (now_iso(), cutoff, deleted, cursor, state["tail_seq"]),
+            )
+            conn.execute(
+                "UPDATE sync_state SET revision = revision + 1, updated_at = ? WHERE id = 1",
+                (now_iso(),),
+            )
+            audit(conn, "queue_cleanup", json.dumps({
+                "cutoff_seq": cutoff,
+                "deleted_count": deleted,
+                "deleted_seqs": [r["seq"] for r in rows],
+                "cursor_seq": cursor,
+                "tail_seq": state["tail_seq"],
+            }, ensure_ascii=False))
+            conn.execute("COMMIT")
+        except ValueError as exc:
+            conn.execute("ROLLBACK")
+            flash(str(exc), "error")
+            return redirect(url_for("index"))
+        except Exception as exc:  # 任何失败都整次回滚，不留半套清理
+            conn.execute("ROLLBACK")
+            app.logger.exception("queue cleanup failed")
+            flash(f"清理失败，本次操作已整体回滚：{exc}", "error")
+            return redirect(url_for("index"))
+    flash(
+        f"清理完成：截止第 {cutoff} 笔，实际删除 {deleted} 条已处理调价明细。"
+        "同步游标与各商品主库目标值保持不变。",
+        "ok",
+    )
     return redirect(url_for("index"))
 
 
@@ -692,11 +890,13 @@ def reset():
         try:
             conn.execute("DELETE FROM branch_products")
             conn.execute("DELETE FROM main_queue")
+            conn.execute("DELETE FROM main_latest")
+            conn.execute("DELETE FROM cleanup_log")
             conn.execute("DELETE FROM trials")
             conn.execute("DELETE FROM audit_log")
             conn.execute(
-                "UPDATE sync_state SET cursor_seq = 0, revision = revision + 1, updated_at = ? "
-                "WHERE id = 1",
+                "UPDATE sync_state SET cursor_seq = 0, tail_seq = 0, "
+                "revision = revision + 1, updated_at = ? WHERE id = 1",
                 (now_iso(),),
             )
             load_seed(conn)
@@ -716,10 +916,14 @@ def api_state():
     trial = find_current_trial(conn)
     return {
         "state": snap["state"],
-        "last_seq": snap["queue"][-1]["seq"] if snap["queue"] else 0,
+        "last_seq": max(
+            snap["state"]["tail_seq"],
+            snap["queue"][-1]["seq"] if snap["queue"] else 0,
+        ),
         "pending": pending_queue(snap),
         "products": snap["products"],
         "targets": main_targets(snap),
+        "last_cleanup": snap["last_cleanup"],
         "trial": None if trial is None else {
             "id": trial["id"], "stale": trial["stale"], "expired": trial["expired"],
             "fingerprint": trial["fingerprint"][:12],

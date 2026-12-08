@@ -42,7 +42,7 @@
 <main class="grid">
   <section class="card queue">
     <h2>主库调价队列 <span class="tag">按提交顺序</span></h2>
-    <p class="hint">队首（第 {{ head.seq if head else '—' }} 笔）可整笔跳过；后续改价按顺序校验“原价 + 版本”。</p>
+    <p class="hint">队首（第 {{ head.seq if head else '—' }} 笔）可整笔跳过；后续改价按顺序校验“原价 + 版本”。已处理的历史明细可按截止序号清理。</p>
     <table>
       <thead>
         <tr><th>序号</th><th>事务</th><th>商品</th><th>原价 → 新价</th><th>版本</th><th>状态</th></tr>
@@ -73,7 +73,28 @@
       {% endfor %}
       </tbody>
     </table>
-    {% if not snap.queue %}<p class="empty">队列为空。</p>{% endif %}
+    {% if not snap.queue %}<p class="empty">队列为空（已处理的历史明细已清理；队尾序号仍保留为 {{ snap.state.tail_seq }}，追加会从第 {{ snap.state.tail_seq + 1 }} 笔继续）。</p>{% endif %}
+
+    <form class="cleanup" method="post" action="{{ url_for('queue_cleanup') }}"
+          onsubmit="return confirm('删除截至该序号的已处理调价明细？此操作不可撤销。')">
+      <div class="cleanup-head">
+        <h3>清理已处理明细</h3>
+        <span class="small muted">只删除同步游标以内的历史；游标与各商品主库目标值保持不变。</span>
+      </div>
+      <div class="inline">
+        <label class="small" for="cutoff_seq">截止序号</label>
+        <input class="num" id="cutoff_seq" name="cutoff_seq" placeholder="如 {{ snap.state.cursor_seq }}"
+               inputmode="numeric" required>
+        <button type="submit" class="secondary">清理截至该号</button>
+        <span class="small muted">同步游标：第 {{ snap.state.cursor_seq }} 笔</span>
+      </div>
+      {% if snap.last_cleanup %}
+      <p class="small cleanup-last">
+        上次清理：截止第 {{ snap.last_cleanup.cutoff_seq }} 笔，实际删除
+        <b>{{ snap.last_cleanup.deleted_count }}</b> 条（{{ snap.last_cleanup.at }}）。
+      </p>
+      {% endif %}
+    </form>
   </section>
 
   <section class="card copy">
@@ -247,7 +268,7 @@
     {% for h in history %}
       <tr>
         <td class="mono small">{{ h.at }}</td>
-        <td>{{ {'trial':'试跑','commit':'确认提交','stale_reject':'拒绝确认','branch_edit':'更正副本','queue_append':'主库追加','reset':'恢复初始'}.get(h.action, h.action) }}</td>
+        <td>{{ {'trial':'试跑','commit':'确认提交','stale_reject':'拒绝确认','branch_edit':'更正副本','queue_append':'主库追加','queue_cleanup':'清理历史','reset':'恢复初始'}.get(h.action, h.action) }}</td>
         <td class="mono small">{{ h.detail }}</td>
       </tr>
     {% else %}
